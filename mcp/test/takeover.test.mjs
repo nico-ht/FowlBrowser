@@ -15,6 +15,7 @@ import { registerTools } from '../src/tools.mjs';
 import { endTurn } from '../src/turns.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const APP_LINK_GAP = 1100; // longer than takeover.mjs APP_LINK_MS
 const clock = (at) => new Date(at).toTimeString().slice(0, 5);
 
 function fakePage(url = 'https://shop.example/checkout') {
@@ -325,6 +326,46 @@ test('a link for another app (mailto:, zoommtg:) is no takeover: the tab is atta
     'and the browser let go of the tab for it\\. FowlBrowser attached again: the tab is still yours, on the same page, but refs from before are void, so call snapshot\\.'));
   assert.ok(!(await call('tab_list', { scope: 'mine' })).text.includes('a link for another app'), 'told once');
   assert.equal((await call('console', { tab: `${browser.key}:1` })).error, false, 'the tab works');
+});
+
+// Measured on Chrome 158 with 1Password (2026-11-28): on a Google sign-in page 1Password's content script framed its own
+// page (chrome-extension://…/universal-sign-on.html), and Chrome let the debugger go at once (target_closed).
+test('another extension framing its own page is no takeover by the user: named as such, resumable without asking', async () => {
+  const listed = () => [{ id: 1, owner: 'you', url: 'https://accounts.google.com/signin' }, { id: 2, owner: 'you', url: 'https://shop.example/' }];
+  const browser = await fakeBrowser({ ids: [1, 2], listed });
+  const frames = (tabId, url) => browser.host.emit('event', 'chrome.debugger.onEvent', [{ tabId }, 'Page.frameRequestedNavigation', { frameId: 'CHILD', reason: 'initialFrameNavigation', url, disposition: 'currentTab' }]);
+  frames(1, 'chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/inline/universal-sign-on.html');
+  detach(browser, 1, 'target_closed');
+  frames(2, 'chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/x.html');
+  await sleep(APP_LINK_GAP);
+  detach(browser, 2, 'target_closed'); // too long after the frame: as before
+  await sleep(400);
+  assert.deepEqual(parks(browser), [{ tabId: 1, kind: 'takeover' }, { tabId: 2, kind: 'takeover' }]);
+  const call = toolsFor(browser);
+  const text = (await call('console', { tab: `${browser.key}:1` })).text;
+  assert.match(text, new RegExp(`Chrome let go of ${browser.key}:1 at \\d\\d:\\d\\d: another browser extension \\(aeblfdkhhhdcdjpifhhbdiojplfjncoa\\) put its own page into a frame of it`));
+  assert.match(text, /The user did not take it over\. .*tab_claim it with resume: true; you need not ask the user/);
+  assert.ok(!text.includes(`The user took over ${browser.key}:1 `), text);
+  assert.match((await call('console', { tab: `${browser.key}:2` })).text, /The user took over \S+:2 /);
+});
+
+test('a resume whose attach Chrome refuses fails at once with Chrome\'s reason and parks the tab again', async () => {
+  const browser = await fakeBrowser({ ids: [1], listed: () => [{ id: 1, owner: 'you', url: 'https://accounts.google.com/signin' }] });
+  const call = toolsFor(browser);
+  const id = `${browser.key}:1`;
+  browser.host.emit('event', 'chrome.debugger.onEvent', [{ tabId: 1 }, 'Page.frameRequestedNavigation', { frameId: 'CHILD', url: 'chrome-extension://abc/p.html' }]);
+  detach(browser, 1, 'target_closed');
+  await sleep(400);
+  browser.relay.model.isAttached = () => false;
+  browser.relay.model.reattach = async () => { throw new Error('Cannot access a chrome-extension:// URL of different extension'); };
+  browser.waitForTab = () => new Promise(() => {}); // never mapped
+  const started = Date.now();
+  const result = await call('tab_claim', { tab: id, resume: true });
+  assert.ok(Date.now() - started < 1000, 'not after the 30 s wait');
+  assert.equal(result.error, true);
+  assert.match(result.text, new RegExp(`Chrome did not let FowlBrowser attach to ${id}: Cannot access a chrome-extension:// URL of different extension\\. Another browser extension still has its own page in a frame of this tab\\.`));
+  assert.match(result.text, /The tab stays parked\.$/);
+  assert.deepEqual(parks(browser), [{ tabId: 1, kind: 'takeover' }, { tabId: 1, kind: 'takeover' }]);
 });
 
 test('a link for another app right after input still being judged (a slow tabs.isShown) is no reattach: the tab is taken over', async () => {

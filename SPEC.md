@@ -535,6 +535,14 @@ A tab this session controls (agent or claimed) is **taken over** only when contr
   start over; record mode journals `tab reattach` with the link), and the next result of any tool starts once with "The
   page in chrome:52 opened mailto:…, a link for another app (if one is installed), and the browser let go of the tab for
   it. FowlBrowser attached again: …". If it does not attach, it is a takeover as before.
+- Not another extension's frame: a frame of the page heading to a `chrome-extension://` page (a password manager's
+  sign-in prompt, e.g. 1Password's `universal-sign-on.html` on a Google sign-in page) makes Chrome let the debugger go
+  (`target_closed`) as it starts loading, and refuse every attach while it is there ("Cannot access a chrome-extension://
+  URL of different extension"; measured with Chrome 158 and 1Password, 2026-11-28). After a `Page.frameRequestedNavigation`
+  to such a URL on the tab (any session) at most 1 s before the detach, a tab still ours on a web page is parked as a
+  takeover, but named for what happened: "Chrome let go of chrome:52 at 14:02: another browser extension (<id>) put its
+  own page into a frame of it, ... The user did not take it over.", with the hint that the agent may resume it without
+  asking once the frame is gone. tab_list shows it as `let go by Chrome for another extension's frame in it`.
 - DevTools opening on the tab: measured on a test Mac (Chrome 154.0.8037.99, Helium 0.18.3.1, 2026-10-11) with the real
   Cmd-Opt-I on a focused agent tab: DevTools opens docked, our debugger session stays (no `onDetach`), calls on the tab
   keep working, so it is no takeover.

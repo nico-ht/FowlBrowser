@@ -1876,7 +1876,8 @@ export function registerTools(server, manager) {
         const tabs = (await b.host.request('tabs.listAll', {})).filter((t) => scope === 'all' || t.owner === 'you');
         out.push(`Browser: ${b.name} ("${b.key}") · ${tabs.length} tab${tabs.length === 1 ? '' : 's'}${scope === 'mine' ? ' controlled by you' : ''}`);
         for (const t of tabs) {
-          const parkedAs = { takeover: '; taken over by the user', handoff: '; handed to the user' }[t.parked] ?? '';
+          const parkedAs = takeover.parked(`${b.key}:${t.id}`)?.extensionFrame ? '; let go by Chrome for another extension\'s frame in it'
+            : { takeover: '; taken over by the user', handoff: '; handed to the user' }[t.parked] ?? '';
           // Who holds another session's tab, so a tab held too long can be traced (an extension before this names nobody).
           const holder = [t.ownerSession, Date.now() - t.ownerSeenAt >= 60_000 && `idle ${Math.floor((Date.now() - t.ownerSeenAt) / 60_000)} min`, t.releasing && 'letting go of it now'].filter(Boolean);
           const owner = t.owner === 'you' ? `you (${t.origin === 'user' ? 'claimed from the user' : 'agent tab'}${parkedAs})`
@@ -1978,10 +1979,22 @@ export function registerTools(server, manager) {
       const parked = await check();
       const claimed = await browser.host.request('tabs.claim', { tabId, resume: resume === true });
       // If the debugger isn't attached (an earlier attach failed), announce the tab again so a retry really retries.
-      if (!browser.relay.model.isAttached(tabId)) browser.relay.model.onTabCreated(claimed);
+      // That attach failing (Chrome refusing it) ends the wait at once, with Chrome's reason.
+      let attachFailed = null;
+      if (!browser.relay.model.isAttached(tabId)) {
+        browser.relay.model.onTabCreated(claimed);
+        attachFailed = browser.relay.model.reattach?.(tabId).then(() => new Promise(() => {}), (error) => {
+          const frame = /chrome-extension:\/\/ URL of different extension/i.test(error.message);
+          throw new Error(`Chrome did not let FowlBrowser attach to ${id}: ${error.message}.` +
+            (frame ? ` Another browser extension still has its own page in a frame of this tab. ${takeover.EXTENSION_FRAME_HINT}` : '') +
+            (parked ? ' The tab stays parked.' : ''));
+        });
+      }
       let tab;
       try {
-        tab = await browser.waitForTab(tabId, NAVIGATION_TIMEOUT_MS);
+        const mapped = browser.waitForTab(tabId, NAVIGATION_TIMEOUT_MS);
+        mapped.catch(() => {}); // still pending when the attach failed first
+        tab = await (attachFailed ? Promise.race([mapped, attachFailed]) : mapped);
       } catch (error) {
         // A resume that did not get the tab back leaves it with the user, parked as before (its notice stays).
         if (parked) await browser.host.request('tabs.park', { tabId, kind: parked.kind }).catch(() => {});

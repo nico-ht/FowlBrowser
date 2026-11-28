@@ -83,6 +83,7 @@ const judging = new WeakMap(); // Tab -> reports of input in it still being judg
 const givenBack = new Set(); // "chrome:52" popups the extension gave back to the user who opened them, for KEEP_MS
 const usersInput = new Map(); // "chrome:52" -> when the user's latest input in it was (onReport)
 const appLinks = new Map(); // "chrome:52" -> { url, at } of the page's latest navigation to a link for another app
+const extensionFrames = new Map(); // "chrome:52" -> { url, at } of the latest frame in its page that went to an extension's page
 const reattached = new Map(); // "chrome:52" -> notice: attached again after a link for another app, not told yet
 const idled = new Map(); // "chrome:52" -> notice: given back to the user after this session sent nothing for 10 min, not told yet
 const recovering = new Map(); // "chrome:52" -> a detach after a link for another app, until judged and attached again
@@ -123,6 +124,9 @@ export function notice(key) {
   if (record.localFile) {
     return `FowlBrowser let go of ${key} at ${clock(record.at)} (${record.how}): it is the user's tab now and nothing of it is read. ` +
       'Don\'t open that file another way; tell the user, and go on in another tab.';
+  }
+  if (record.extensionFrame) {
+    return `Chrome let go of ${key} at ${clock(record.at)}: ${record.how}. The user did not take it over. ${EXTENSION_FRAME_HINT}`;
   }
   return `The user took over ${key} at ${clock(record.at)} (${record.how}). Stop working in that tab, tell the user where you got to, and ask before going on.` +
     (record.gone ? '' : ' If they say to carry on there, call tab_claim on it with resume: true.');
@@ -222,10 +226,10 @@ export function markEnding(key) {
 // The user took the tab over (its debugger went, or it closed): noted at once (so every later signal and call sees it),
 // parked, journaled. Nothing is cleaned up in the page: without the debugger nothing reaches it (the cursor overlay
 // fades on its own idle timer, the popup scripts switch themselves off).
-export async function takeOver(browser, tabId, how, { tab = browser.tabs.get(tabId), gone = false, localFile = false } = {}) {
+export async function takeOver(browser, tabId, how, { tab = browser.tabs.get(tabId), gone = false, localFile = false, extensionFrame = null } = {}) {
   const key = keyOf(browser, tabId);
   if (records.has(key) || browser.host.closed) return;
-  records.set(key, { kind: 'takeover', at: Date.now(), tabId, how, gone, localFile });
+  records.set(key, { kind: 'takeover', at: Date.now(), tabId, how, gone, localFile, extensionFrame });
   unseen.add(key);
   debug('takeover', key, how);
   for (const listener of takeoverWaits.get(key) ?? []) listener(notice(key));
@@ -319,19 +323,29 @@ export function watchTakeovers(browser) {
       else if (!source?.sessionId && cdpMethod === 'Page.downloadWillBegin') downloaded.set(keyOf(browser, source?.tabId), Date.now());
       else if (!source?.sessionId && cdpMethod === 'Page.frameRequestedNavigation' && appLink(cdpParams?.url)) {
         appLinks.set(keyOf(browser, source?.tabId), { url: cdpParams.url, at: Date.now() });
+      } else if (cdpMethod === 'Page.frameRequestedNavigation' && /^chrome-extension:/i.test(cdpParams?.url ?? '')) {
+        extensionFrames.set(keyOf(browser, source?.tabId), { url: cdpParams.url, at: Date.now() });
       }
     }
   });
   // The connection ended (the browser quit, the extension reloaded): none of its tabs is this session's any more, and a
   // browser restart numbers tabs from the start again, so its records must not hold a new tab of the same id.
   browser.host.on('close', () => {
-    for (const map of [records, unseen, parking, ending, inputs, crashed, downloaded, lastTabs, givenBack, usersInput, appLinks, reattached]) {
+    for (const map of [records, unseen, parking, ending, inputs, crashed, downloaded, lastTabs, givenBack, usersInput, appLinks, extensionFrames, reattached]) {
       for (const key of map.keys()) if (key.startsWith(`${browser.key}:`)) map.delete(key);
     }
   });
 }
 
 const BROWSER_PAGE = /^(chrome|chrome-extension|chrome-search|chrome-untrusted|devtools|edge|brave|about):/;
+// Another extension putting its own page into a frame of the tab (a password manager's sign-in prompt on a login page):
+// Chrome lets no extension's debugger stay on, or attach to, a tab showing another extension's page, so it lets the
+// debugger go (target_closed) as that frame starts loading, and refuses every attach while the frame is there ("Cannot
+// access a chrome-extension:// URL of different extension"). Measured on Chrome 158 with 1Password, 2026-11-28.
+export const EXTENSION_FRAME_HINT = 'Once that frame is gone (the page moved on, or the user closed the extension\'s prompt in it), ' +
+  'tab_claim it with resume: true; you need not ask the user for that. While the frame stays, no agent can control the tab: tell the user, ' +
+  'who can close the extension\'s prompt or do that step there themselves.';
+const extensionOf = (url) => /^chrome-extension:\/\/([^/]+)/i.exec(url ?? '')?.[1] ?? '';
 // A link the browser hands to another app (mailto:, tel:, zoommtg:, slack:...): neither a web page nor a browser page.
 const appLink = (url) => /^[a-z][a-z0-9+.-]*:/i.test(url ?? '') && !BROWSER_PAGE.test(url)
   && !/^(https?|data|blob|javascript|file|filesystem|view-source|wss?):/i.test(url);
@@ -345,6 +359,8 @@ async function onDetach(browser, tabId, reason, left) {
   const url = tab?.page.url();
   const link = Date.now() - (appLinks.get(key)?.at ?? -Infinity) <= APP_LINK_MS ? appLinks.get(key).url : null;
   appLinks.delete(key);
+  const frame = Date.now() - (extensionFrames.get(key)?.at ?? -Infinity) <= APP_LINK_MS ? extensionFrames.get(key).url : null;
+  extensionFrames.delete(key);
   lastTabs.set(key, tab);
   setTimeout(() => lastTabs.delete(key), CLOSED_BY_PAGE_MS).unref();
   if (reason === 'canceled_by_user') return takeOver(browser, tabId, 'pressed Cancel on the browser\'s debugging bar', { tab });
@@ -375,6 +391,10 @@ async function onDetach(browser, tabId, reason, left) {
       if (records.has(key)) return;
       // The user's input near the detach, however long the checks above took.
       if (!judging.get(tab)?.size && !((usersInput.get(key) ?? -Infinity) >= detachedAt - KEEP_MS) && await reattach(browser, tabId, link, url, tab)) return;
+    }
+    if (frame && !BROWSER_PAGE.test(info.url)) {
+      const how = `another browser extension (${extensionOf(frame)}) put its own page into a frame of it, and Chrome lets no extension control a tab that shows another extension's page`;
+      return takeOver(browser, tabId, how, { tab, extensionFrame: frame });
     }
     const how = BROWSER_PAGE.test(info.url) && info.url !== 'about:blank' ? `opened a browser page (${info.url.slice(0, 60)})` : 'took the tab out of the agent\'s control';
     await takeOver(browser, tabId, how, { tab });
@@ -421,7 +441,7 @@ async function onRemoved(browser, tabId, removeInfo) {
   // Chrome closes a new tab whose first navigation became a download (it never showed a page), and the extension a
   // tabs.openChild child likewise.
   const download = recently(downloaded, key, CLOSED_BY_PAGE_MS) && ['', 'about:blank'].includes(tab?.page.url());
-  for (const map of [inputs, ending, crashed, downloaded, usersInput, appLinks, reattached]) map.delete(key);
+  for (const map of [inputs, ending, crashed, downloaded, usersInput, appLinks, extensionFrames, reattached]) map.delete(key);
   if (removeInfo?.idle) { // still open, the user's again: this session had sent nothing for 10 minutes
     idled.set(key, `FowlBrowser gave ${key} back to the user at ${clock(Date.now())}, as this session had not used the browser for 10 minutes. To go on there, tab_claim it again.`);
     return;
